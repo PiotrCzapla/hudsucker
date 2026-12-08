@@ -75,9 +75,14 @@ pub struct WantsAddr(());
 #[derive(Debug)]
 pub(crate) enum AddrOrListener {
     Addr(SocketAddr),
-    Listener(TcpListener),
+    Listener(Listener),
+}
+
+#[derive(Debug)]
+pub(crate) enum Listener {
+    Tcp(TcpListener),
     #[cfg(unix)]
-    UnixListener(UnixListener),
+    Unix(UnixListener),
 }
 
 impl ProxyBuilder<WantsAddr> {
@@ -96,7 +101,7 @@ impl ProxyBuilder<WantsAddr> {
     /// Set a listener to use for the proxy server.
     pub fn with_listener(self, listener: TcpListener) -> ProxyBuilder<WantsCa> {
         ProxyBuilder(WantsCa {
-            al: AddrOrListener::Listener(listener),
+            al: AddrOrListener::Listener(Listener::Tcp(listener)),
         })
     }
 
@@ -107,7 +112,7 @@ impl ProxyBuilder<WantsAddr> {
     #[cfg(unix)]
     pub fn with_unix_listener(self, listener: UnixListener) -> ProxyBuilder<WantsCa> {
         ProxyBuilder(WantsCa {
-            al: AddrOrListener::UnixListener(listener),
+            al: AddrOrListener::Listener(Listener::Unix(listener)),
         })
     }
 }

@@ -1,5 +1,4 @@
 mod internal;
-mod listener;
 
 pub mod builder;
 
@@ -10,7 +9,7 @@ use crate::{
     builder::ProxyBuilder,
     certificate_authority::CertificateAuthority,
 };
-use builder::{AddrOrListener, WantsAddr};
+use builder::{AddrOrListener, Listener, WantsAddr};
 use hyper::service::service_fn;
 use hyper_util::{
     client::legacy::{Builder as ClientBuilder, Client, connect::Connect},
@@ -18,9 +17,11 @@ use hyper_util::{
     server::conn::auto::Builder as ServerBuilder,
 };
 use internal::InternalProxy;
-use listener::Listener;
-use std::{error::Error as StdError, sync::Arc};
-use tokio::net::TcpListener;
+use std::{error::Error as StdError, io, sync::Arc};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+};
 use tokio_graceful::Shutdown;
 use tokio_tungstenite::Connector;
 use tracing::error;
@@ -125,83 +126,88 @@ where
             builder
         });
 
-        let proxy = InternalProxy {
-            ca: self.ca,
-            client,
-            server,
-            http_handler: self.http_handler,
-            websocket_handler: self.websocket_handler,
-            websocket_connector: self.websocket_connector,
-            client_addr: ([0, 0, 0, 0], 0).into(),
+        let listener = match self.al {
+            AddrOrListener::Addr(addr) => Listener::Tcp(TcpListener::bind(addr).await?),
+            AddrOrListener::Listener(listener) => listener,
         };
-        match self.al {
-            AddrOrListener::Addr(addr) => {
-                serve_listener(
-                    TcpListener::bind(addr).await?,
-                    proxy,
-                    self.graceful_shutdown,
-                )
-                .await
-            }
-            AddrOrListener::Listener(listener) => {
-                serve_listener(listener, proxy, self.graceful_shutdown).await
-            }
-            #[cfg(unix)]
-            AddrOrListener::UnixListener(listener) => {
-                serve_listener(listener, proxy, self.graceful_shutdown).await
+
+        let shutdown = Shutdown::new(self.graceful_shutdown);
+        let guard = shutdown.guard_weak();
+
+        let proxy = |client_addr| InternalProxy {
+            ca: Arc::clone(&self.ca),
+            client: client.clone(),
+            server: server.clone(),
+            http_handler: self.http_handler.clone(),
+            websocket_handler: self.websocket_handler.clone(),
+            websocket_connector: self.websocket_connector.clone(),
+            client_addr,
+        };
+
+        loop {
+            let accept = async {
+                match &listener {
+                    Listener::Tcp(listener) => {
+                        let (stream, client_addr) = listener.accept().await?;
+                        serve_connection(&shutdown, stream, proxy(client_addr));
+                    }
+                    #[cfg(unix)]
+                    Listener::Unix(listener) => {
+                        // A Unix client has no IP address or port.
+                        let (stream, _) = listener.accept().await?;
+                        serve_connection(&shutdown, stream, proxy(([0, 0, 0, 0], 0).into()));
+                    }
+                }
+                io::Result::Ok(())
+            };
+
+            tokio::select! {
+                res = accept => {
+                    if let Err(e) = res {
+                        error!(error = &e as &dyn StdError, "Failed to accept incoming connection");
+                    }
+                }
+                _ = guard.cancelled() => {
+                    break;
+                }
             }
         }
+
+        shutdown.shutdown().await;
+
+        Ok(())
     }
 }
 
-async fn serve_listener<L, C, CA, H, W, F>(
-    listener: L,
+fn serve_connection<S, C, CA, H, W>(
+    shutdown: &Shutdown,
+    stream: S,
     proxy: InternalProxy<C, CA, H, W>,
-    graceful_shutdown: F,
-) -> Result<(), Error>
-where
-    L: Listener,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     C: Connect + Clone + Send + Sync + 'static,
     CA: CertificateAuthority,
     H: HttpHandler,
     W: WebSocketHandler,
-    F: Future<Output = ()> + Send + 'static,
 {
-    let shutdown = Shutdown::new(graceful_shutdown);
-    let guard = shutdown.guard_weak();
-    loop {
-        tokio::select! {
-            res = listener.accept() => {
-                let (stream, client_addr) = match res {
-                    Ok(connection) => connection,
-                    Err(e) => {
-                        error!(error = &e as &dyn StdError, "Failed to accept incoming connection");
-                        continue;
-                    }
-                };
-                let mut proxy = proxy.clone();
-                proxy.client_addr = client_addr;
-                let server = proxy.server.clone();
-                shutdown.spawn_task_fn(move |guard| async move {
-                    let conn = server.serve_connection_with_upgrades(
-                        TokioIo::new(stream),
-                        service_fn(move |req| proxy.clone().proxy(req)),
-                    );
-                    let mut conn = std::pin::pin!(conn);
-                    if let Err(err) = tokio::select! {
-                        conn = conn.as_mut() => conn,
-                        _ = guard.cancelled() => {
-                            conn.as_mut().graceful_shutdown();
-                            conn.await
-                        }
-                    } {
-                        error!(error = &err, "Error serving connection");
-                    }
-                });
+    let server = proxy.server.clone();
+
+    shutdown.spawn_task_fn(move |guard| async move {
+        let conn = server.serve_connection_with_upgrades(
+            TokioIo::new(stream),
+            service_fn(move |req| proxy.clone().proxy(req)),
+        );
+
+        let mut conn = std::pin::pin!(conn);
+
+        if let Err(err) = tokio::select! {
+            conn = conn.as_mut() => conn,
+            _ = guard.cancelled() => {
+                conn.as_mut().graceful_shutdown();
+                conn.await
             }
-            _ = guard.cancelled() => break,
+        } {
+            error!(error = &err, "Error serving connection");
         }
-    }
-    shutdown.shutdown().await;
-    Ok(())
+    });
 }
